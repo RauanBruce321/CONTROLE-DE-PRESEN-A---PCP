@@ -318,6 +318,7 @@ tr.resolved-row td { background:#e2f0d9!important; }
     <div class="field"><label>ANO</label><select id="dashYear"></select></div>
     <div class="field"><label>MÊS</label><select id="dashMonth"></select></div>
     <div class="field"><label>VISÃO DO PERÍODO</label><select id="dashDay" class="daily-filter"></select></div>
+    <div class="field"><label>TURNO (SELECIONE UM OU MAIS)</label><select id="dashShift" multiple size="4" style="min-width:170px"><option value="1ºT">1ºT</option><option value="INTERMEDIÁRIO">INTERMEDIÁRIO</option><option value="2ºT">2ºT</option><option value="3ºT">3ºT</option></select><small>Sem seleção = todos os turnos</small></div>
     <button class="btn btn-blue" id="refreshDashboard">Atualizar indicadores</button>
    </div></div></div>
    <div class="summary-grid">
@@ -531,23 +532,24 @@ function pcpMergeForSync(key, remoteValue, localValue){
  return pcpMergeValues(remoteValue,localValue,true);
 }
 async function pcpBootstrap(){
- if(!SUPABASE_URL||!SUPABASE_ANON_KEY||SUPABASE_ANON_KEY.includes("COLE_AQUI")){pcpSetStatus("SEM CHAVE","Supabase não configurado.");return false;}
+ if(!SUPABASE_URL||!SUPABASE_ANON_KEY||SUPABASE_ANON_KEY.includes("COLE_AQUI")){pcpSetStatus("CONFIGURAÇÃO PENDENTE","Supabase não configurado.");return false;}
  try{
-  pcpSetStatus("CONECTANDO","Carregando registros do Supabase e protegendo alterações pendentes...");
+  pcpSetStatus("CONECTANDO","Buscando a base central do PCP...");
   if(!pcpClient)pcpClient=createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:false,autoRefreshToken:false},realtime:{params:{eventsPerSecond:10}}});
   const {data,error}=await pcpClient.from(PCP_TABLE).select("key,value,updated_at");if(error)throw error;
   const rows=Array.isArray(data)?data:[],remoteKeys=new Set(rows.map(r=>String(r.key)));
-  // Nuvem atualiza o cache, exceto chaves com alteração local pendente, que são preservadas.
-  for(const row of rows){if(!row?.key)continue;const key=String(row.key);if(pcpSyncQueue.has(key))continue;const localRaw=localStorage.getItem(APP_STORAGE_PREFIX+key);let localValue;try{localValue=localRaw===null?undefined:JSON.parse(localRaw);}catch(_){localValue=undefined;}const merged=pcpMergeValues(row.value,localValue,false);pcpLocalSave(key,merged);if(localValue!==undefined&&JSON.stringify(merged)!==JSON.stringify(row.value)){pcpSyncQueue.set(key,merged);pcpPersistQueue();}}
+  // Supabase é a base central: cache antigo de outro dispositivo nunca é mesclado por padrão.
+  // Somente registros com gravação pendente neste dispositivo são mesclados e enviados.
+  for(const row of rows){if(!row?.key)continue;const key=String(row.key);if(pcpSyncQueue.has(key)){const merged=pcpMergeValues(row.value,pcpSyncQueue.get(key),true);pcpSyncQueue.set(key,merged);pcpLocalSave(key,merged);pcpPersistQueue();}else{pcpLocalSave(key,row.value);}}
   for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(k&&k.startsWith(APP_STORAGE_PREFIX)){const key=k.slice(APP_STORAGE_PREFIX.length);if(!remoteKeys.has(key)&&!pcpSyncQueue.has(key))localStorage.removeItem(k);}}
   pcpRemoteReady=true;pcpLastError="";pcpLastCloudCheck=Date.now();
-  pcpSetStatus(pcpSyncQueue.size?"PENDENTE SINCRONIZAÇÃO":"BASE SINCRONIZADA",pcpSyncQueue.size?`${pcpSyncQueue.size} alteração(ões) local(is) aguardando envio.`:"Dados carregados do Supabase.");
+  pcpSetStatus(pcpSyncQueue.size?"SINCRONIZANDO ALTERAÇÕES":"BASE CENTRAL ATUALIZADA",pcpSyncQueue.size?`${pcpSyncQueue.size} alteração(ões) deste dispositivo sendo enviada(s).`:"Base central carregada e atualizada.");
   if(pcpSyncQueue.size)await pcpFlushSync();return true;
- }catch(err){pcpLastError=err?.message||String(err);pcpRemoteReady=false;pcpSetStatus("NUVEM INDISPONÍVEL","Dados locais são preservados e aguardam sincronização: "+pcpLastError);console.warn("PCP Supabase bootstrap:",err);return false;}
+ }catch(err){pcpLastError=err?.message||String(err);pcpRemoteReady=false;pcpSetStatus("SINCRONIZAÇÃO PENDENTE","Dados locais preservados. Envio será tentado novamente automaticamente.");console.warn("PCP conexão Supabase:",err);return false;}
 }
 async function pcpMergeBeforeSync(batch){return batch;}
-async function pcpFlushSync(){if(pcpSyncBusy||!pcpRemoteReady||!pcpClient||!navigator.onLine||!pcpSyncQueue.size)return false;pcpSyncBusy=true;let allOk=true;try{for(const [key,value] of [...pcpSyncQueue.entries()]){try{const latest=pcpSyncQueue.get(key);if(latest===undefined)continue;const {data:remoteRow,error:readError}=await pcpClient.from(PCP_TABLE).select("value").eq("key",key).maybeSingle();if(readError)throw readError;const merged=pcpMergeForSync(key,remoteRow?.value,latest);const {error}=await pcpClient.from(PCP_TABLE).upsert({key,value:merged,updated_at:new Date().toISOString()},{onConflict:"key"});if(error)throw error;if(pcpSyncQueue.get(key)===latest){pcpSyncQueue.delete(key);pcpLocalSave(key,merged);}}catch(err){allOk=false;pcpLastError=err?.message||String(err);console.warn("PCP fila sync:",err);}}}finally{pcpSyncBusy=false;pcpPersistQueue();pcpLastCloudCheck=Date.now();pcpSetStatus(allOk&&!pcpSyncQueue.size?"SALVO NO SUPABASE":"PENDENTE SINCRONIZAÇÃO",allOk&&!pcpSyncQueue.size?"Fila local sincronizada com a nuvem.":`${pcpSyncQueue.size} alteração(ões) pendente(s): ${pcpLastError||"aguardando conexão"}`);}return allOk&&!pcpSyncQueue.size;}
-async function pcpQueueSync(key,value){const stableKey=String(key),stableValue=JSON.parse(JSON.stringify(value));if(!pcpLocalSave(stableKey,stableValue))return false;pcpSyncQueue.set(stableKey,stableValue);pcpPersistQueue();pcpSetStatus("SALVO LOCAL · PENDENTE", "Alteração salva no dispositivo e aguardando confirmação da nuvem.");if(pcpRemoteReady&&pcpClient&&navigator.onLine){return pcpFlushSync();}return true;}
+async function pcpFlushSync(){if(pcpSyncBusy||!pcpRemoteReady||!pcpClient||!navigator.onLine||!pcpSyncQueue.size)return false;pcpSyncBusy=true;let allOk=true;try{while(pcpSyncQueue.size){const [key,queuedValue]=pcpSyncQueue.entries().next().value;try{const {data:remoteRow,error:readError}=await pcpClient.from(PCP_TABLE).select("value").eq("key",key).maybeSingle();if(readError)throw readError;const latest=pcpSyncQueue.get(key);if(latest===undefined)continue;const merged=pcpMergeForSync(key,remoteRow?.value,latest);const {error}=await pcpClient.from(PCP_TABLE).upsert({key,value:merged,updated_at:new Date().toISOString()},{onConflict:"key"});if(error)throw error;if(pcpSyncQueue.get(key)===latest){pcpSyncQueue.delete(key);pcpLocalSave(key,merged);}else{pcpSyncQueue.set(key,pcpMergeValues(merged,pcpSyncQueue.get(key),true));}}catch(err){allOk=false;pcpLastError=err?.message||String(err);console.warn("PCP envio imediato:",err);break;}}}finally{pcpSyncBusy=false;pcpPersistQueue();pcpLastCloudCheck=Date.now();pcpSetStatus(allOk&&!pcpSyncQueue.size?"SALVO E SINCRONIZADO":"SALVO · ENVIO PENDENTE",allOk&&!pcpSyncQueue.size?"Gravação confirmada no Supabase; outros dispositivos recebem via tempo real.":"Alteração salva neste dispositivo. Envio será repetido automaticamente: "+(pcpLastError||"aguardando conexão"));}return allOk&&!pcpSyncQueue.size;}
+async function pcpQueueSync(key,value){const stableKey=String(key),stableValue=JSON.parse(JSON.stringify(value));if(!pcpLocalSave(stableKey,stableValue))return false;pcpSyncQueue.set(stableKey,stableValue);pcpPersistQueue();pcpSetStatus("SALVANDO E SINCRONIZANDO","Ação salva localmente e enviada imediatamente ao Supabase.");if(pcpRemoteReady&&pcpClient&&navigator.onLine){const sent=await pcpFlushSync();return sent||true;}return true;}
 function pcpApplyRemoteChange(key, value, deleted=false) {
  const empty = deleted ? null : value;
  if(key==="users" && !deleted){ users=Array.isArray(value)?value:users; if(currentUser){const fresh=users.find(u=>u.id===currentUser.id&&u.enabled);if(fresh){currentUser=fresh;document.getElementById("currentUser").textContent=fresh.name;document.getElementById("currentRole").textContent=fresh.role==="admin"?"ADMIN":String(fresh.role||"LÍDER DE OPERAÇÕES").toUpperCase();document.getElementById("currentRole").className="badge "+fresh.role;}else logout();} renderUsers(); }
@@ -572,7 +574,7 @@ function pcpApplyRemoteSnapshot(rows) {
   const storageKey=APP_STORAGE_PREFIX+key;
   if(pcpSyncQueue.has(key))continue;
   let localValue;try{const raw=localStorage.getItem(storageKey);localValue=raw===null?undefined:JSON.parse(raw);}catch(_){localValue=undefined;}
-  const merged=pcpMergeValues(row.value,localValue,false),next=JSON.stringify(merged);
+  const merged=pcpSyncQueue.has(key)?pcpMergeValues(row.value,pcpSyncQueue.get(key),true):row.value,next=JSON.stringify(merged);
   if(localStorage.getItem(storageKey)===next)continue;
   localStorage.setItem(storageKey,next);
   if(localValue!==undefined&&JSON.stringify(merged)!==JSON.stringify(row.value)){pcpSyncQueue.set(key,merged);pcpPersistQueue();}
@@ -602,7 +604,7 @@ async function pcpForcePull(){
 async function pcpFallbackSync(){
  if(!pcpClient||pcpRealtimeActive||pcpFallbackBusy||!navigator.onLine)return;
  const ok=await pcpForcePull();
- if(ok)pcpSetStatus("SINCRONIZADO","Conferência automática ativa enquanto o Realtime reconecta.");
+ if(ok)pcpSetStatus("BASE CONFERIDA","Atualização de segurança concluída enquanto o tempo real reconecta.");
  else pcpSetStatus("SEM SINCRONIA",pcpLastError||"Falha ao consultar alterações remotas.");
 }
 function pcpStartFallback(){
@@ -626,7 +628,7 @@ function pcpStartRealtime(){
    
    if(pcpSyncQueue.has(key))return;
    let localValue;try{const raw=localStorage.getItem(storageKey);localValue=raw===null?undefined:JSON.parse(raw);}catch(_){localValue=undefined;}
-   const merged=pcpMergeValues(row.value,localValue,false),next=JSON.stringify(merged);
+   const merged=pcpSyncQueue.has(key)?pcpMergeValues(row.value,pcpSyncQueue.get(key),true):row.value,next=JSON.stringify(merged);
    if(localStorage.getItem(storageKey)===next)return;
    localStorage.setItem(storageKey,next);
    if(localValue!==undefined&&JSON.stringify(merged)!==JSON.stringify(row.value)){pcpSyncQueue.set(key,merged);pcpPersistQueue();}
@@ -640,7 +642,7 @@ function pcpStartRealtime(){
     Promise.resolve().then(async()=>{if(!pcpRemoteReady)await pcpBootstrap();await pcpForcePull();});
    }else if(["CHANNEL_ERROR","TIMED_OUT","CLOSED"].includes(status)){
     pcpRealtimeActive=false;
-    pcpSetStatus("RECONECTANDO","Canal Realtime indisponível; conferência automática de segurança ativada.");
+    pcpSetStatus("ATUALIZAÇÃO AUTOMÁTICA REATIVANDO","Canal em reconexão; o PCP mantém gravações e tenta novamente automaticamente.");
     pcpStartFallback();
    }
   });
@@ -1217,7 +1219,7 @@ function renderDiaristas(){
  const exportBtn=document.getElementById("exportDiaristas");if(exportBtn)exportBtn.classList.toggle("hidden",!canManageDiaristas());
  const monthEl=document.getElementById("diaMonth");if(!monthEl)return;
  if(!monthEl.value)monthEl.value=todayISO().slice(0,7);
- const month=monthEl.value;const rows=diaristaRecords.filter(r=>String(r.date||"").slice(0,7)===month).sort((a,b)=>a.date.localeCompare(b.date)||a.time.localeCompare(b.time));
+ const month=monthEl.value;const rows=diaristaRecords.filter(r=>String(r.date||"").slice(0,7)===month).sort((a,b)=>b.date.localeCompare(a.date)||b.time.localeCompare(a.time));
  const planned=rows.reduce((n,r)=>n+Number(r.planned||0),0),actual=rows.reduce((n,r)=>n+Number(r.actual||0),0);
  document.getElementById("diaPlannedTotal").textContent=planned;document.getElementById("diaActualTotal").textContent=actual;document.getElementById("diaMonthPercent").textContent=planned?Math.round(actual/planned*100)+"%":"—";
  document.getElementById("diaCount").textContent=`${rows.length} ENTRADAS`;body.innerHTML="";
@@ -1247,21 +1249,25 @@ function refreshEmployeeLists(){
 function val(id){return document.getElementById(id).value.trim()}
 function updateDashboard(){
  const y=Number(document.getElementById("dashYear")?.value??currentPeriod.year),m=Number(document.getElementById("dashMonth")?.value??currentPeriod.month);
- const data=load("presence_"+periodKey(y,m),{}),counts=Object.fromEntries(STATUSES.map(k=>[k,0]));
+ const rawData=load("presence_"+periodKey(y,m),{}),counts=Object.fromEntries(STATUSES.map(k=>[k,0]));
  const selectedDay=Number(document.getElementById("dashDay")?.value||0),monthMode=selectedDay===0;
+ const selectedShifts=[...(document.getElementById("dashShift")?.selectedOptions||[])].map(o=>o.value);
+ const filteredEmployees=employees.filter(e=>!selectedShifts.length||selectedShifts.includes(String(e.shift||e.turno||"")));
+ const allowedIds=new Set(filteredEmployees.map(e=>String(e.id)));
+ const data=Object.fromEntries(Object.entries(rawData).filter(([id])=>allowedIds.has(String(id))));
  Object.values(data).forEach(days=>{for(const [d,st] of Object.entries(days||{})){if((monthMode||Number(d)===selectedDay)&&st&&st!=="DL"&&counts[st]!==undefined)counts[st]++;}});
  const monthPrefix=`${y}-${String(m+1).padStart(2,"0")}`;
  counts.DL=dismissalRecords.filter(r=>String(r.endDate||r.date||"").startsWith(monthPrefix)&&(!selectedDay||Number(String(r.endDate||r.date).slice(8,10))===selectedDay)).length;
  document.getElementById("mEmployees").textContent=employees.length;
  document.getElementById("mPresent").textContent=counts.P;document.getElementById("mAbsent").textContent=counts.F;
  document.getElementById("mDaysOff").textContent=counts.FOL+counts.DSR+counts.SAB+counts.FD+counts.FJE;
- document.getElementById("mAT").textContent=counts.AT+counts.AF;document.getElementById("mABN").textContent=counts.ABN+counts.PDA;document.getElementById("mDSR").textContent=counts.DSR;
+ document.getElementById("mAT").textContent=counts.AT;document.getElementById("mABN").textContent=counts.ABN+counts.PDA;document.getElementById("mDSR").textContent=counts.DSR;
  const denominator=counts.P+counts.F+counts.AF+counts.AT+counts.ABN+counts.PDA;document.getElementById("mAdherence").textContent=denominator?`${Math.round(counts.P/denominator*100)}%`:"—";
  const max=Math.max(1,...Object.values(counts));
  document.getElementById("statusChart").innerHTML=Object.entries(counts).filter(([k,n])=>n>0).map(([code,n])=>`<div class="bar-row"><span>${code} – ${STATUS_LABELS[code]}</span><div class="bar-track"><div class="bar-fill" style="width:${n/max*100}%;background:${STATUS_COLORS[code]}"></div></div><b>${n}</b></div>`).join("")||'<div class="empty">Sem apontamentos neste período.</div>';
- const monthly=[];for(let i=11;i>=0;i--){const dt=new Date(y,m-i,1),pd=load("presence_"+periodKey(dt.getFullYear(),dt.getMonth()),{});let p=0,f=0;Object.values(pd).forEach(days=>Object.values(days).forEach(st=>{if(st==="P")p++;else if(["F","AF","AT","ABN","PDA"].includes(st))f++}));const den=p+f;monthly.push({label:MONTHS[dt.getMonth()].slice(0,3)+"/"+String(dt.getFullYear()).slice(-2),ad:den?Math.round(p/den*100):0,abs:den?Math.round(f/den*100):0});}
+ const monthly=[];for(let i=11;i>=0;i--){const dt=new Date(y,m-i,1),pdRaw=load("presence_"+periodKey(dt.getFullYear(),dt.getMonth()),{}),pd=Object.fromEntries(Object.entries(pdRaw).filter(([id])=>allowedIds.has(String(id))));let p=0,f=0;Object.values(pd).forEach(days=>Object.values(days).forEach(st=>{if(st==="P")p++;else if(["F","AF","AT","ABN","PDA"].includes(st))f++}));const den=p+f;monthly.push({label:MONTHS[dt.getMonth()].slice(0,3)+"/"+String(dt.getFullYear()).slice(-2),ad:den?Math.round(p/den*100):0,abs:den?Math.round(f/den*100):0});}
  document.getElementById("monthlyAnalysis").innerHTML=monthly.map(o=>`<div class="bar-row" style="grid-template-columns:70px 1fr 125px"><span>${o.label}</span><div><div class="bar-track"><div class="bar-fill" style="width:${o.ad}%"></div></div><div class="bar-track" style="margin-top:3px"><div class="bar-fill" style="width:${o.abs}%;background:#c8102e"></div></div></div><b>${o.ad}% / ${o.abs}%</b></div>`).join("");
- const eb=document.getElementById("employeeAnalysisBody");if(eb)eb.innerHTML=employees.map(emp=>{const vals=Object.entries(data[emp.id]||{}).filter(([d])=>monthMode||Number(d)===selectedDay).map(([,v])=>v),p=vals.filter(v=>v==="P").length,f=vals.filter(v=>["F","AF","AT","ABN","PDA"].includes(v)).length,den=p+f;return `<tr><td>${escapeHTML(emp.name)}</td><td>${p}</td><td>${f}</td><td>${den?Math.round(f/den*100)+"%":"—"}</td><td>${den?Math.round(p/den*100)+"%":"—"}</td></tr>`}).join("");
+ const eb=document.getElementById("employeeAnalysisBody");if(eb)eb.innerHTML=filteredEmployees.map(emp=>{const vals=Object.entries(data[emp.id]||{}).filter(([d])=>monthMode||Number(d)===selectedDay).map(([,v])=>v),p=vals.filter(v=>v==="P").length,f=vals.filter(v=>["F","AF","AT","ABN","PDA"].includes(v)).length,den=p+f;return `<tr><td>${escapeHTML(emp.name)}</td><td>${p}</td><td>${f}</td><td>${den?Math.round(f/den*100)+"%":"—"}</td><td>${den?Math.round(p/den*100)+"%":"—"}</td></tr>`}).join("");
 }
 function renderUsers(){
  if(!canAdmin())return;
@@ -1351,6 +1357,7 @@ function initEvents(){
  document.getElementById("refreshDashboard").addEventListener("click",updateDashboard);
  document.getElementById("dashYear").addEventListener("change",updateDashboard);
  document.getElementById("dashDay").addEventListener("change",updateDashboard);
+ document.getElementById("dashShift").addEventListener("change",updateDashboard);
  document.getElementById("dashMonth").addEventListener("change",updateDashboard);
  document.getElementById("saveUser").addEventListener("click",saveUser);
  document.getElementById("addCatalogScale").addEventListener("click",()=>addCatalogItem("scale"));
