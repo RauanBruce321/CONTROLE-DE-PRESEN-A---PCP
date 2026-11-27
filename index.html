@@ -501,53 +501,53 @@ function pcpSetStatus(label, title) {
  const el = document.getElementById("pcpSyncStatus");
  if (el) { el.textContent = label; el.title = title || label; }
 }
-// Supabase é a única fonte oficial. O navegador não envia cache/fila antiga para a nuvem.
-function pcpLocalEntries() { return []; }
-function pcpPersistQueue(){ try{localStorage.removeItem(PCP_PENDING_KEY);}catch(_){} }
-function pcpLoadQueue(){ pcpSyncQueue.clear(); try{localStorage.removeItem(PCP_PENDING_KEY);}catch(_){} }
-function pcpRestoreQueuedValues(){}
-async function pcpBootstrap() {
- if(!SUPABASE_URL || !SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.includes("COLE_AQUI")) {
-  pcpSetStatus("SEM CHAVE","Configure a conexão com o Supabase."); return false;
+// Persistência segura: grava local imediatamente (com leitura de confirmação), mantém fila
+// durável e sincroniza com Supabase quando a conexão estiver disponível.
+function pcpLocalEntries(){
+ const entries=[];try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&k.startsWith(APP_STORAGE_PREFIX)){const key=k.slice(APP_STORAGE_PREFIX.length);entries.push({key,value:JSON.parse(localStorage.getItem(k)||"null")});}}}catch(_){}return entries;
+}
+function pcpPersistQueue(){try{localStorage.setItem(PCP_PENDING_KEY,JSON.stringify([...pcpSyncQueue.entries()].map(([key,value])=>({key,value,queuedAt:new Date().toISOString()}))));}catch(e){console.error("PCP fila local:",e);}}
+function pcpLoadQueue(){pcpSyncQueue.clear();try{const q=JSON.parse(localStorage.getItem(PCP_PENDING_KEY)||"[]");if(Array.isArray(q))q.forEach(item=>{if(item&&item.key)pcpSyncQueue.set(String(item.key),item.value);});}catch(_){} }
+function pcpRestoreQueuedValues(){for(const [key,value] of pcpSyncQueue){try{localStorage.setItem(APP_STORAGE_PREFIX+key,JSON.stringify(value));}catch(_){}}}
+function pcpLocalSave(key,value){const raw=JSON.stringify(value);try{localStorage.setItem(APP_STORAGE_PREFIX+key,raw);if(localStorage.getItem(APP_STORAGE_PREFIX+key)!==raw)throw new Error("Confirmação de gravação local falhou.");return true;}catch(err){pcpLastError=err?.message||String(err);pcpSetStatus("ERRO LOCAL",pcpLastError);notify("Falha ao guardar localmente. Não feche a tela até resolver.");return false;}}
+// Merge por registro/campo: evita que uma gravação de um usuário substitua toda a base de outro.
+function pcpMergeValues(remote, local, preferLocal=true){
+ if(remote===undefined)return local; if(local===undefined)return remote;
+ if(Array.isArray(remote)&&Array.isArray(local)){
+  const idOf=x=>x&&typeof x==='object'?(x.id??x.mat??x.matricula??x.key):null;
+  if(remote.every(x=>x&&typeof x==='object')&&local.every(x=>x&&typeof x==='object')){
+   const out=[],idx=new Map();
+   for(const item of remote){const id=idOf(item);if(id==null){out.push(item);continue;}idx.set(String(id),out.length);out.push(item);}
+   for(const item of local){const id=idOf(item);if(id==null){out.push(item);continue;}const k=String(id);if(idx.has(k)){const at=idx.get(k);out[at]=pcpMergeValues(out[at],item,preferLocal);}else{idx.set(k,out.length);out.push(item);}}return out;
+  }
+  // Arrays without stable IDs: do not concatenate duplicate primitive catalog values.
+  const out=[...remote];for(const item of local)if(!out.some(x=>JSON.stringify(x)===JSON.stringify(item)))out.push(item);return out;
  }
- try {
-  pcpSetStatus("CONECTANDO","Carregando a base oficial do Supabase...");
-  if(!pcpClient) pcpClient=createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:false,autoRefreshToken:false},realtime:{params:{eventsPerSecond:10}}});
-  const {data,error}=await pcpClient.from(PCP_TABLE).select("key,value,updated_at");
-  if(error) throw error;
-  const rows=Array.isArray(data)?data:[];
-  const remoteKeys=new Set(rows.map(r=>String(r.key)));
-  // Limpa somente o cache do app que não existe mais na nuvem; não o reenvia.
-  for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(k&&k.startsWith(APP_STORAGE_PREFIX)&&!remoteKeys.has(k.slice(APP_STORAGE_PREFIX.length)))localStorage.removeItem(k);}
-  for(const row of rows){if(row?.key)localStorage.setItem(APP_STORAGE_PREFIX+row.key,JSON.stringify(row.value));}
-  pcpSyncQueue.clear();pcpPersistQueue();pcpRemoteReady=true;pcpLastError="";pcpLastCloudCheck=Date.now();
-  pcpSetStatus("BASE ATUALIZADA","Dados carregados diretamente do Supabase. Nenhum cache antigo foi enviado.");
-  return true;
- } catch(err) {
-  pcpLastError=err?.message||String(err);pcpRemoteReady=false;
-  pcpSetStatus("ERRO NA NUVEM","Não foi possível carregar a base oficial: "+pcpLastError);
-  console.error("PCP Supabase:",err);return false;
- }
+ if(remote&&local&&typeof remote==='object'&&typeof local==='object'){const out={...remote};for(const k of Object.keys(local)){if(k in remote)out[k]=pcpMergeValues(remote[k],local[k],preferLocal);else out[k]=local[k];}return out;}
+ return preferLocal?local:remote;
+}
+function pcpMergeForSync(key, remoteValue, localValue){
+ // Presence/approval are nested maps (colaborador -> dia/status); generic object merge keeps both sides' distinct fields.
+ return pcpMergeValues(remoteValue,localValue,true);
+}
+async function pcpBootstrap(){
+ if(!SUPABASE_URL||!SUPABASE_ANON_KEY||SUPABASE_ANON_KEY.includes("COLE_AQUI")){pcpSetStatus("SEM CHAVE","Supabase não configurado.");return false;}
+ try{
+  pcpSetStatus("CONECTANDO","Carregando registros do Supabase e protegendo alterações pendentes...");
+  if(!pcpClient)pcpClient=createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:false,autoRefreshToken:false},realtime:{params:{eventsPerSecond:10}}});
+  const {data,error}=await pcpClient.from(PCP_TABLE).select("key,value,updated_at");if(error)throw error;
+  const rows=Array.isArray(data)?data:[],remoteKeys=new Set(rows.map(r=>String(r.key)));
+  // Nuvem atualiza o cache, exceto chaves com alteração local pendente, que são preservadas.
+  for(const row of rows){if(!row?.key)continue;const key=String(row.key);if(pcpSyncQueue.has(key))continue;const localRaw=localStorage.getItem(APP_STORAGE_PREFIX+key);let localValue;try{localValue=localRaw===null?undefined:JSON.parse(localRaw);}catch(_){localValue=undefined;}const merged=pcpMergeValues(row.value,localValue,false);pcpLocalSave(key,merged);if(localValue!==undefined&&JSON.stringify(merged)!==JSON.stringify(row.value)){pcpSyncQueue.set(key,merged);pcpPersistQueue();}}
+  for(let i=localStorage.length-1;i>=0;i--){const k=localStorage.key(i);if(k&&k.startsWith(APP_STORAGE_PREFIX)){const key=k.slice(APP_STORAGE_PREFIX.length);if(!remoteKeys.has(key)&&!pcpSyncQueue.has(key))localStorage.removeItem(k);}}
+  pcpRemoteReady=true;pcpLastError="";pcpLastCloudCheck=Date.now();
+  pcpSetStatus(pcpSyncQueue.size?"PENDENTE SINCRONIZAÇÃO":"BASE SINCRONIZADA",pcpSyncQueue.size?`${pcpSyncQueue.size} alteração(ões) local(is) aguardando envio.`:"Dados carregados do Supabase.");
+  if(pcpSyncQueue.size)await pcpFlushSync();return true;
+ }catch(err){pcpLastError=err?.message||String(err);pcpRemoteReady=false;pcpSetStatus("NUVEM INDISPONÍVEL","Dados locais são preservados e aguardam sincronização: "+pcpLastError);console.warn("PCP Supabase bootstrap:",err);return false;}
 }
 async function pcpMergeBeforeSync(batch){return batch;}
-async function pcpFlushSync(){}
-async function pcpQueueSync(key,value){
- if(!pcpRemoteReady||!pcpClient||!navigator.onLine){
-  pcpSetStatus("NÃO SALVO","Sem conexão confirmada com o Supabase. O lançamento não foi gravado.");
-  notify("Não foi possível salvar: conecte ao Supabase e tente novamente.");return false;
- }
- const stableValue=JSON.parse(JSON.stringify(value)),stableKey=String(key);
- const previous=pcpWriteChains.get(stableKey)||Promise.resolve();
- const task=previous.catch(()=>{}).then(async()=>{
-  pcpSetStatus("SALVANDO...","Enviando diretamente para o Supabase.");
-  const {error}=await pcpClient.from(PCP_TABLE).upsert({key:stableKey,value:stableValue,updated_at:new Date().toISOString()},{onConflict:"key"});
-  if(error)throw error;
-  localStorage.setItem(APP_STORAGE_PREFIX+stableKey,JSON.stringify(stableValue));
-  pcpLastCloudCheck=Date.now();pcpSetStatus("SALVO NO SUPABASE","Gravação confirmada na base oficial.");return true;
- }).catch(err=>{pcpLastError=err?.message||String(err);pcpSetStatus("FALHA AO SALVAR",pcpLastError);notify("Falha ao salvar no Supabase: "+pcpLastError);console.error("PCP gravação direta:",err);return false;});
- pcpWriteChains.set(stableKey,task);
- try{return await task;}finally{if(pcpWriteChains.get(stableKey)===task)pcpWriteChains.delete(stableKey);}
-}
+async function pcpFlushSync(){if(pcpSyncBusy||!pcpRemoteReady||!pcpClient||!navigator.onLine||!pcpSyncQueue.size)return false;pcpSyncBusy=true;let allOk=true;try{for(const [key,value] of [...pcpSyncQueue.entries()]){try{const latest=pcpSyncQueue.get(key);if(latest===undefined)continue;const {data:remoteRow,error:readError}=await pcpClient.from(PCP_TABLE).select("value").eq("key",key).maybeSingle();if(readError)throw readError;const merged=pcpMergeForSync(key,remoteRow?.value,latest);const {error}=await pcpClient.from(PCP_TABLE).upsert({key,value:merged,updated_at:new Date().toISOString()},{onConflict:"key"});if(error)throw error;if(pcpSyncQueue.get(key)===latest){pcpSyncQueue.delete(key);pcpLocalSave(key,merged);}}catch(err){allOk=false;pcpLastError=err?.message||String(err);console.warn("PCP fila sync:",err);}}}finally{pcpSyncBusy=false;pcpPersistQueue();pcpLastCloudCheck=Date.now();pcpSetStatus(allOk&&!pcpSyncQueue.size?"SALVO NO SUPABASE":"PENDENTE SINCRONIZAÇÃO",allOk&&!pcpSyncQueue.size?"Fila local sincronizada com a nuvem.":`${pcpSyncQueue.size} alteração(ões) pendente(s): ${pcpLastError||"aguardando conexão"}`);}return allOk&&!pcpSyncQueue.size;}
+async function pcpQueueSync(key,value){const stableKey=String(key),stableValue=JSON.parse(JSON.stringify(value));if(!pcpLocalSave(stableKey,stableValue))return false;pcpSyncQueue.set(stableKey,stableValue);pcpPersistQueue();pcpSetStatus("SALVO LOCAL · PENDENTE", "Alteração salva no dispositivo e aguardando confirmação da nuvem.");if(pcpRemoteReady&&pcpClient&&navigator.onLine){return pcpFlushSync();}return true;}
 function pcpApplyRemoteChange(key, value, deleted=false) {
  const empty = deleted ? null : value;
  if(key==="users" && !deleted){ users=Array.isArray(value)?value:users; if(currentUser){const fresh=users.find(u=>u.id===currentUser.id&&u.enabled);if(fresh){currentUser=fresh;document.getElementById("currentUser").textContent=fresh.name;document.getElementById("currentRole").textContent=fresh.role==="admin"?"ADMIN":String(fresh.role||"LÍDER DE OPERAÇÕES").toUpperCase();document.getElementById("currentRole").className="badge "+fresh.role;}else logout();} renderUsers(); }
@@ -570,10 +570,13 @@ function pcpApplyRemoteSnapshot(rows) {
   const key=String(row.key);remoteKeys.add(key);
   
   const storageKey=APP_STORAGE_PREFIX+key;
-  const next=JSON.stringify(row.value);
+  if(pcpSyncQueue.has(key))continue;
+  let localValue;try{const raw=localStorage.getItem(storageKey);localValue=raw===null?undefined:JSON.parse(raw);}catch(_){localValue=undefined;}
+  const merged=pcpMergeValues(row.value,localValue,false),next=JSON.stringify(merged);
   if(localStorage.getItem(storageKey)===next)continue;
   localStorage.setItem(storageKey,next);
-  pcpApplyRemoteChange(key,row.value,false);
+  if(localValue!==undefined&&JSON.stringify(merged)!==JSON.stringify(row.value)){pcpSyncQueue.set(key,merged);pcpPersistQueue();}
+  pcpApplyRemoteChange(key,merged,false);
  }
  // A consulta é um retrato completo da tabela: a nuvem prevalece também nas exclusões.
  for(let i=localStorage.length-1;i>=0;i--){
@@ -616,15 +619,18 @@ function pcpStartRealtime(){
    const key=String(row.key),storageKey=APP_STORAGE_PREFIX+key;
    if(payload.eventType==="DELETE"){
     
-    if(localStorage.getItem(storageKey)!==null){localStorage.removeItem(storageKey);pcpApplyRemoteChange(key,null,true);}
+    if(localStorage.getItem(storageKey)!==null&&!pcpSyncQueue.has(key)){localStorage.removeItem(storageKey);pcpApplyRemoteChange(key,null,true);}
     return;
    }
    // Se há edição local pendente, ela permanece protegida e será enviada à nuvem.
    
-   const next=JSON.stringify(row.value);
+   if(pcpSyncQueue.has(key))return;
+   let localValue;try{const raw=localStorage.getItem(storageKey);localValue=raw===null?undefined:JSON.parse(raw);}catch(_){localValue=undefined;}
+   const merged=pcpMergeValues(row.value,localValue,false),next=JSON.stringify(merged);
    if(localStorage.getItem(storageKey)===next)return;
    localStorage.setItem(storageKey,next);
-   pcpApplyRemoteChange(key,row.value,false);
+   if(localValue!==undefined&&JSON.stringify(merged)!==JSON.stringify(row.value)){pcpSyncQueue.set(key,merged);pcpPersistQueue();}
+   pcpApplyRemoteChange(key,merged,false);
   })
   .subscribe(status=>{
    if(status==="SUBSCRIBED"){
@@ -647,12 +653,13 @@ async function pcpReconnect(){
   if(pcpRealtimeChannel&&pcpClient){try{await pcpClient.removeChannel(pcpRealtimeChannel)}catch(_){} }
   pcpRealtimeChannel=null;pcpRealtimeActive=false;pcpClient=null;pcpRemoteReady=false;
   await pcpBootstrap();
-  if(pcpClient){pcpStartRealtime();}
+  if(pcpClient){pcpStartRealtime();if(pcpRemoteReady)await pcpFlushSync();}
  }finally{pcpReconnectBusy=false;}
 }
 pcpLoadQueue();
 
-if (await pcpBootstrap()) {
+await pcpBootstrap();
+{
 /*
   CONFIGURAÇÃO SUPABASE
   1) Crie um projeto Supabase.
