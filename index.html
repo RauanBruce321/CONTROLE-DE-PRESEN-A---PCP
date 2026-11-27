@@ -511,7 +511,7 @@ function pcpLocalEntries(){
 function pcpPersistQueue(){try{localStorage.setItem(PCP_PENDING_KEY,JSON.stringify([...pcpSyncQueue.entries()].map(([key,value])=>({key,value,queuedAt:new Date().toISOString()}))));}catch(e){console.error("PCP fila local:",e);}}
 function pcpLoadQueue(){pcpSyncQueue.clear();try{const q=JSON.parse(localStorage.getItem(PCP_PENDING_KEY)||"[]");if(Array.isArray(q))q.forEach(item=>{if(item&&item.key)pcpSyncQueue.set(String(item.key),item.value);});}catch(_){} }
 function pcpRestoreQueuedValues(){for(const [key,value] of pcpSyncQueue){try{localStorage.setItem(APP_STORAGE_PREFIX+key,JSON.stringify(value));}catch(_){}}}
-function pcpLocalSave(key,value){const raw=JSON.stringify(value);try{localStorage.setItem(APP_STORAGE_PREFIX+key,raw);if(localStorage.getItem(APP_STORAGE_PREFIX+key)!==raw)throw new Error("Confirmação de gravação local falhou.");return true;}catch(err){pcpLastError=err?.message||String(err);pcpSetStatus("ERRO LOCAL",pcpLastError);notify("Falha ao guardar localmente. Não feche a tela até resolver.");return false;}}
+function pcpLocalSave(key,value){const raw=JSON.stringify(value);try{localStorage.setItem(APP_STORAGE_PREFIX+key,raw);if(localStorage.getItem(APP_STORAGE_PREFIX+key)!==raw)throw new Error("Confirmação de gravação local falhou.");return true;}catch(err){pcpLastError=err?.message||String(err);pcpSetStatus("ERRO LOCAL",pcpLastError);console.error("PCP falha de gravação local:",err);return false;}}
 // Merge por registro/campo: evita que uma gravação de um usuário substitua toda a base de outro.
 function pcpMergeValues(remote, local, preferLocal=true){
  if(remote===undefined)return local; if(local===undefined)return remote;
