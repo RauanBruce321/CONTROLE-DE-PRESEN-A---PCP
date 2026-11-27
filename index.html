@@ -487,6 +487,7 @@ const PCP_PENDING_KEY = "pcp_v2_pending_sync_queue";
 let pcpClient = null;
 let pcpRemoteReady = false;
 let pcpSyncTimer = null;
+let pcpRetryTimer = null;
 let pcpSyncQueue = new Map();
 const pcpWriteChains = new Map();
 let pcpSyncBusy = false;
@@ -545,10 +546,10 @@ async function pcpBootstrap(){
   pcpRemoteReady=true;pcpLastError="";pcpLastCloudCheck=Date.now();
   pcpSetStatus(pcpSyncQueue.size?"SINCRONIZANDO ALTERAÇÕES":"BASE CENTRAL ATUALIZADA",pcpSyncQueue.size?`${pcpSyncQueue.size} alteração(ões) deste dispositivo sendo enviada(s).`:"Base central carregada e atualizada.");
   if(pcpSyncQueue.size)await pcpFlushSync();return true;
- }catch(err){pcpLastError=err?.message||String(err);pcpRemoteReady=false;pcpSetStatus("SINCRONIZAÇÃO PENDENTE","Dados locais preservados. Envio será tentado novamente automaticamente.");console.warn("PCP conexão Supabase:",err);return false;}
+ }catch(err){pcpLastError=err?.message||String(err);pcpRemoteReady=false;pcpSetStatus("SINCRONIZAÇÃO PENDENTE",`Falha ao acessar/sincronizar o Supabase: ${pcpLastError}. Os dados locais permanecem na fila.`);console.warn("PCP conexão Supabase:",err);return false;}
 }
 async function pcpMergeBeforeSync(batch){return batch;}
-async function pcpFlushSync(){if(pcpSyncBusy||!pcpRemoteReady||!pcpClient||!navigator.onLine||!pcpSyncQueue.size)return false;pcpSyncBusy=true;let allOk=true;try{while(pcpSyncQueue.size){const [key,queuedValue]=pcpSyncQueue.entries().next().value;try{const {data:remoteRow,error:readError}=await pcpClient.from(PCP_TABLE).select("value").eq("key",key).maybeSingle();if(readError)throw readError;const latest=pcpSyncQueue.get(key);if(latest===undefined)continue;const merged=pcpMergeForSync(key,remoteRow?.value,latest);const {error}=await pcpClient.from(PCP_TABLE).upsert({key,value:merged,updated_at:new Date().toISOString()},{onConflict:"key"});if(error)throw error;if(pcpSyncQueue.get(key)===latest){pcpSyncQueue.delete(key);pcpLocalSave(key,merged);}else{pcpSyncQueue.set(key,pcpMergeValues(merged,pcpSyncQueue.get(key),true));}}catch(err){allOk=false;pcpLastError=err?.message||String(err);console.warn("PCP envio imediato:",err);break;}}}finally{pcpSyncBusy=false;pcpPersistQueue();pcpLastCloudCheck=Date.now();pcpSetStatus(allOk&&!pcpSyncQueue.size?"SALVO E SINCRONIZADO":"SALVO · ENVIO PENDENTE",allOk&&!pcpSyncQueue.size?"Gravação confirmada no Supabase; outros dispositivos recebem via tempo real.":"Alteração salva neste dispositivo. Envio será repetido automaticamente: "+(pcpLastError||"aguardando conexão"));}return allOk&&!pcpSyncQueue.size;}
+async function pcpFlushSync(){if(pcpSyncBusy||!pcpRemoteReady||!pcpClient||!navigator.onLine||!pcpSyncQueue.size)return false;pcpSyncBusy=true;let allOk=true;try{while(pcpSyncQueue.size){const [key,queuedValue]=pcpSyncQueue.entries().next().value;try{const {data:remoteRow,error:readError}=await pcpClient.from(PCP_TABLE).select("value").eq("key",key).maybeSingle();if(readError)throw readError;const latest=pcpSyncQueue.get(key);if(latest===undefined)continue;const merged=pcpMergeForSync(key,remoteRow?.value,latest);const {error}=await pcpClient.from(PCP_TABLE).upsert({key,value:merged,updated_at:new Date().toISOString()},{onConflict:"key"});if(error)throw error;if(pcpSyncQueue.get(key)===latest){pcpSyncQueue.delete(key);pcpLocalSave(key,merged);}else{pcpSyncQueue.set(key,pcpMergeValues(merged,pcpSyncQueue.get(key),true));}}catch(err){allOk=false;pcpLastError=err?.message||String(err);console.warn("PCP envio imediato:",err);break;}}}finally{pcpSyncBusy=false;pcpPersistQueue();pcpLastCloudCheck=Date.now();pcpSetStatus(allOk&&!pcpSyncQueue.size?"SALVO E SINCRONIZADO":"FALHA NO ENVIO · PENDENTE",allOk&&!pcpSyncQueue.size?"Gravação confirmada no Supabase; outros dispositivos recebem via tempo real.":"Erro real no envio ao Supabase: "+(pcpLastError||"sem resposta do servidor")+". A alteração local está na fila e será tentada novamente automaticamente.");}return allOk&&!pcpSyncQueue.size;}
 async function pcpQueueSync(key,value){const stableKey=String(key),stableValue=JSON.parse(JSON.stringify(value));if(!pcpLocalSave(stableKey,stableValue))return false;pcpSyncQueue.set(stableKey,stableValue);pcpPersistQueue();pcpSetStatus("SALVANDO E SINCRONIZANDO","Ação salva localmente e enviada imediatamente ao Supabase.");if(pcpRemoteReady&&pcpClient&&navigator.onLine){const sent=await pcpFlushSync();return sent||true;}return true;}
 function pcpApplyRemoteChange(key, value, deleted=false) {
  const empty = deleted ? null : value;
@@ -659,6 +660,12 @@ async function pcpReconnect(){
  }finally{pcpReconnectBusy=false;}
 }
 pcpLoadQueue();
+// Retry automático periódico: a fila não fica dependente de reabrir o app ou mudar a conexão.
+if(!pcpRetryTimer)pcpRetryTimer=setInterval(async()=>{
+ if(!navigator.onLine||pcpReconnectBusy||pcpSyncBusy)return;
+ if(!pcpRemoteReady){await pcpReconnect();return;}
+ if(pcpSyncQueue.size)await pcpFlushSync();
+},8000);
 
 await pcpBootstrap();
 {
